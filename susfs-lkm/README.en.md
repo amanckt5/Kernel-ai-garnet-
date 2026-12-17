@@ -1,0 +1,63 @@
+[中文](README.md)
+
+[x64 Device Compatibility](https://github.com/ymuuuu/susfs4ksu-lkm-x64)
+
+# susfs4ksu-lkm
+
+A loadable kernel module (LKM) port of SUSFS: run susfs without recompiling the kernel.
+
+## Loading
+
+Pick the `.ko` that matches the device kernel, e.g. a 5.15 device uses `susfs_guard_lkm-android13-5.15.ko`.
+
+**KernelSU devices**:
+
+```sh
+ksud insmod /data/adb/loader/susfs_guard_lkm.ko
+```
+
+**Non-KernelSU devices**: use the `susfs_insmod` loader shipped with the release:
+
+```sh
+susfs_insmod /data/adb/loader/susfs_guard_lkm.ko
+```
+
+Uninstall:
+
+```sh
+rmmod susfs_guard_lkm
+```
+
+## Flashing as a KernelSU module
+
+To skip picking the `.ko` by hand, each release also ships a packaged module `susfs_guard_lkm-module-<tag>-arm64.zip`: flash it in a KernelSU manager and reboot. The module picks the `.ko` for the device kernel (`/proc/sys/kernel/osrelease`), loads it with `expose_proc=1`, applies no susfs rules, and skips if susfs is already present. arm64 and KernelSU-compatible managers only. `expose_proc=1` creates the `/proc/susfs_*` control nodes; sus rules are applied through them. To remove it: disable or remove the module in the KSU manager (takes effect after a reboot), or `rmmod susfs_guard_lkm` to unload it live.
+
+To choose a KMI manually, edit the module's `kmi_override` and set it to the desired KMI.
+
+Loading normally runs in the module's `post-fs-data` stage. To opt into loading from the earlier common `post-fs-data.d` stage, run as root:
+
+```sh
+touch /data/adb/modules/susfs_guard_lkm/early_load
+```
+
+Reboot to apply. Remove that file and reboot to return to normal loading; upgrades preserve it. Both stages use the same loader, skip an existing SUSFS interface, and respect safe mode and disabled/removed modules. Uninstall removes only this module's common dispatcher; it does not unload the running LKM.
+
+Use early loading when SUSFS rules or original kstat snapshots must be configured before module post-fs-data scripts and mounts. It makes the interface available sooner, so those operations can run at the required boot stage. If the manager applies SUSFS settings before common scripts, an earlier loading stage is still required. The module only loads the LKM; the manager applies settings.
+
+## WebUI
+
+The module page in the manager has two switches, the kernel log (`/proc/susfs_enable_log`) and the AVC log spoof (`/proc/susfs_avc_spoof`). A switch is written to its node at once and remembered in `/data/adb/susfs_guard_lkm/toggles`. The loader puts it back after the next successful load. A switch you never touched keeps the module's own default. Rules are not part of this, they still come from the manager.
+
+There is also a status line for `selinux_hide`, with no switch. If the installed root manager's own kernel patch already carries `selinux_hide`, it says so and this module leaves it alone, since a second implementation here would fight the one your manager already runs. If it does not, the line turns into a warning telling you to use KernelSU or a supported fork for this feature. This module does not implement its own (see `/proc/susfs_selinux_hide` in the interface docs for why).
+
+## Interface docs
+
+All `/proc` control nodes: see **[PROC_INTERFACES.en.md](PROC_INTERFACES.en.md)**.
+
+## License
+
+GPL-2.0, see [LICENSE](LICENSE). Ported from: [susfs4ksu](https://gitlab.com/simonpunk/susfs4ksu) (feature logic and hook points), [SukiSU-Ultra](https://github.com/SukiSU-Ultra/SukiSU-Ultra) (`patch_memory` / `lsm_hook` / `symbol_resolver`).
+
+## Disclaimer
+
+For technical research and study only. Use at your own risk.

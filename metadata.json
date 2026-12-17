@@ -1,6 +1,6 @@
 {
-  "name": "",
-  "description": "",
+  "name": "Garnet SUSFS LKM",
+  "description": "Garnet (Redmi Note 13 Pro 5G / SM7435) standalone SUSFS LKM implementation and GitHub Actions workflow prepared for direct GitHub repository sync.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

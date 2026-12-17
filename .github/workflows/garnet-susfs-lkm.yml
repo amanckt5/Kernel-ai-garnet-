@@ -1,0 +1,149 @@
+# SPDX-License-Identifier: GPL-2.0-only
+name: garnet-susfs-lkm
+
+on:
+  push:
+    branches:
+      - susfs-lkm-garnet
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag override (defaults to vGarnet-<short_sha>)
+        required: false
+        default: ""
+      kmi_override:
+        description: Force KMI override inside packaged ZIP
+        required: false
+        default: "android12-5.10"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Run host unit tests and Garnet source audit
+        run: |
+          set -euo pipefail
+          python susfs-lkm/.susfs-fork/pack_extra.py --check
+          cc -O2 -Wall -Wextra -Werror -o /tmp/insmod_match_test susfs-lkm/tools/insmod_match_test.c
+          /tmp/insmod_match_test
+          cc -O2 -Wall -Wextra -Werror -o /tmp/propwait_trie_test susfs-lkm/tools/propwait_trie_test.c
+          /tmp/propwait_trie_test
+          for t in susfs-lkm/tools/test_*.py; do
+            echo "=== Running $t ==="
+            python "$t"
+          done
+          sh susfs-lkm/.susfs-fork/module/guard_test.sh
+          KERNEL_ROOT="$PWD"
+          if [ ! -f "$KERNEL_ROOT/arch/arm64/configs/gki_defconfig" ]; then
+            KERNEL_ROOT="/tmp/garnet-kernel"
+            git clone --depth=1 --branch lineage-24.0 https://github.com/amanckt5/android_kernel_xiaomi_sm7435.git "$KERNEL_ROOT"
+          fi
+          python susfs-lkm/tools/verify_garnet_ko.py --kernel-root "$KERNEL_ROOT" --json-out garnet-source-audit.json
+      - name: Upload host validation report
+        uses: actions/upload-artifact@v4
+        with:
+          name: garnet-host-validation
+          path: garnet-source-audit.json
+
+  build-garnet:
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    container:
+      image: ghcr.io/ylarod/ddk-min:android12-5.10-20260828@sha256:272ada1e61c525116032246df2a790d1ccec1804b7a9e0b09203c5e650dcb78e
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Build Garnet LKM and freestanding tools
+        run: |
+          set -eu
+          mkdir -p dist/assets
+          {
+            echo "=== Kernel tree: $KDIR ==="
+            make -k -C "$KDIR" M="$PWD/susfs-lkm/kernel" ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 modules -j"$(nproc)"
+            clang --target=aarch64-linux-gnu -O2 -nostdlib -static-pie \
+              -fno-stack-protector -fno-builtin -fuse-ld=lld -Wl,-e,_start \
+              -o dist/assets/susfs_insmod susfs-lkm/tools/susfs_insmod.c
+            clang --target=aarch64-linux-gnu -O2 -nostdlib -static-pie \
+              -fno-stack-protector -fno-builtin -fuse-ld=lld -Wl,-e,_start \
+              -o dist/assets/susfs_sc susfs-lkm/tools/susfs_sc.c
+            clang --target=aarch64-linux-gnu -O2 -nostdlib -static-pie \
+              -fno-stack-protector -fno-builtin -fuse-ld=lld -Wl,-e,_start \
+              -o dist/assets/susfs_propwait susfs-lkm/tools/susfs_propwait.c
+          } 2>&1 | tee dist/garnet-build.log
+          cp susfs-lkm/kernel/susfs_guard_lkm.ko dist/assets/susfs_guard_lkm-android12-5.10.ko
+      - name: Verify Garnet module and package KernelSU ZIP
+        run: |
+          set -eu
+          TAG="${{ inputs.tag }}"
+          if [ -z "$TAG" ]; then
+            SHORT_SHA="$(printf '%.7s' "${GITHUB_SHA:-local00}")"
+            TAG="vGarnet-$SHORT_SHA"
+          fi
+          KMI="${{ inputs.kmi_override || 'android12-5.10' }}"
+          SYMVERS_ARG=""
+          if [ -n "${KDIR:-}" ] && [ -f "$KDIR/Module.symvers" ]; then
+            SYMVERS_ARG="--symvers $KDIR/Module.symvers"
+          fi
+          KROOT_ARG=""
+          if [ -f "$PWD/arch/arm64/configs/gki_defconfig" ]; then
+            KROOT_ARG="--kernel-root $PWD"
+          elif command -v git >/dev/null 2>&1; then
+            git clone --depth=1 --branch lineage-24.0 https://github.com/amanckt5/android_kernel_xiaomi_sm7435.git /tmp/garnet-kernel
+            KROOT_ARG="--kernel-root /tmp/garnet-kernel"
+          fi
+          # shellcheck disable=SC2086
+          python3 susfs-lkm/tools/verify_garnet_ko.py \
+            $KROOT_ARG \
+            $SYMVERS_ARG \
+            --ko dist/assets/susfs_guard_lkm-android12-5.10.ko \
+            --json-out dist/garnet-verification.json
+          python3 - <<'PY' > dist/ddk-images.json
+          import json
+          print(json.dumps(["ghcr.io/ylarod/ddk-min:android12-5.10-20260828@sha256:272ada1e61c525116032246df2a790d1ccec1804b7a9e0b09203c5e650dcb78e"], indent=2))
+          PY
+          ZIP="dist/susfs_guard_lkm-garnet-$TAG-arm64.zip"
+          python3 susfs-lkm/tools/pack_module.py \
+            --ko-dir dist/assets \
+            --insmod dist/assets/susfs_insmod \
+            --tag "$TAG" \
+            --sha "${GITHUB_SHA:-}" \
+            --run-id "${GITHUB_RUN_ID:-}" \
+            --ddk-images dist/ddk-images.json \
+            --kmi-override "$KMI" \
+            --out "$ZIP"
+          python3 susfs-lkm/.susfs-fork/pack_extra.py \
+            --zip "$ZIP" \
+            --sc dist/assets/susfs_sc \
+            --watch dist/assets/susfs_propwait \
+            --no-update-json \
+            --workflow .github/workflows/garnet-susfs-lkm.yml \
+            --rejects dist/pack-rejects
+          (
+            cd dist
+            sha256sum assets/susfs_guard_lkm-android12-5.10.ko "$(basename "$ZIP")" garnet-verification.json > SHA256SUMS.txt
+          )
+          cat dist/SHA256SUMS.txt
+      - name: Upload Garnet build deliverables
+        uses: actions/upload-artifact@v4
+        with:
+          name: garnet-susfs-lkm-artifacts
+          path: |
+            dist/assets/susfs_guard_lkm-android12-5.10.ko
+            dist/susfs_guard_lkm-garnet-*.zip
+            dist/SHA256SUMS.txt
+            dist/garnet-verification.json
+            dist/garnet-build.log
